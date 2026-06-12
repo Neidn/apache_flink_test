@@ -499,3 +499,122 @@ docker exec -it cdc-jobmanager ./bin/flink list
 ```bash
 docker exec cdc-postgres psql -U flinkcdc -d appdb -c "\dp users"
 ```
+
+---
+
+## 멀티 스키마 운영
+
+스키마가 여러 개일 때 각 스키마를 독립된 Flink Job으로 운영합니다.
+스키마별로 장애 격리, 독립 재시작, Lag 모니터링이 가능합니다.
+
+### 파일 구조
+
+```
+flink/sql/
+├── cdc_schema_template.sql   # 템플릿 (복사 후 사용)
+├── cdc_schema_a.sql          # schema_a 전용 Job
+├── cdc_schema_b.sql          # schema_b 전용 Job
+├── run_all_schemas.sh        # 전체 Job 일괄 제출
+└── savepoint_all.sh          # 전체 Job Savepoint 일괄 생성
+```
+
+### 스키마 추가 절차
+
+템플릿을 복사해서 스키마명만 치환합니다.
+
+```bash
+# 1. 템플릿 복사
+cp flink/sql/cdc_schema_template.sql flink/sql/cdc_schema_a.sql
+
+# 2. 스키마명 일괄 치환 (SCHEMA_NAME → schema_a)
+sed -i 's/SCHEMA_NAME/schema_a/g' flink/sql/cdc_schema_a.sql
+
+# 3. 치환 결과 확인
+grep -n 'schema_a' flink/sql/cdc_schema_a.sql
+
+# 4. 컨테이너에 복사
+docker cp flink/sql/cdc_schema_a.sql \
+  cdc-jobmanager:/opt/flink/sql/cdc_schema_a.sql
+```
+
+### PostgreSQL 스키마 생성 및 권한
+
+```sql
+-- 스키마 생성
+CREATE SCHEMA schema_a;
+
+-- 권한 부여
+GRANT USAGE ON SCHEMA schema_a TO flinkcdc;
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON ALL TABLES IN SCHEMA schema_a TO flinkcdc;
+
+-- 이후 생성 테이블에도 자동 적용
+ALTER DEFAULT PRIVILEGES IN SCHEMA schema_a
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO flinkcdc;
+```
+
+### Job 실행
+
+**개별 실행**
+
+```bash
+docker exec -it cdc-jobmanager \
+  ./bin/sql-client.sh -f /opt/flink/sql/cdc_schema_a.sql
+
+docker exec -it cdc-jobmanager \
+  ./bin/sql-client.sh -f /opt/flink/sql/cdc_schema_b.sql
+```
+
+**일괄 실행 (run_all_schemas.sh)**
+
+```bash
+# 전체 실행
+bash flink/sql/run_all_schemas.sh
+
+# 특정 스키마만 실행
+bash flink/sql/run_all_schemas.sh schema_a schema_b
+```
+
+스크립트 동작:
+- `cdc_*.sql` 파일을 자동 수집해서 순차 제출
+- 이미 RUNNING 중인 Job은 건너뜀 (중복 방지)
+- 제출 간격 3초 (JobManager 과부하 방지)
+- 성공/실패 요약 및 로그 파일 저장
+
+### Savepoint 일괄 생성
+
+스키마 추가/변경/재시작 전에 실행합니다.
+
+```bash
+# 전체 Job Savepoint
+bash flink/sql/savepoint_all.sh
+
+# 특정 Job만
+bash flink/sql/savepoint_all.sh <JOB_ID>
+```
+
+저장 위치: `/flink/checkpoints/savepoints/`
+
+### Job 상태 모니터링
+
+```bash
+# 전체 Job 목록 및 상태
+docker exec -it cdc-jobmanager ./bin/flink list
+
+# 특정 스키마 Job만 확인
+docker exec -it cdc-jobmanager ./bin/flink list \
+  | grep -E 'schema_a|schema_b'
+```
+
+Flink Web UI(http://localhost:8081)에서 스키마별 Job이 분리되어 표시되며
+각 Job의 Lag, Checkpoint 상태를 독립적으로 확인할 수 있습니다.
+
+### 스키마별 방식 선택 기준
+
+| 상황 | 권장 방식 |
+|---|---|
+| 스키마별 Cut-over 시점이 다름 | 파일 분리 (독립 Job) |
+| 스키마별 담당자/팀이 다름 | 파일 분리 (독립 Job) |
+| 스키마 간 테이블이 JOIN 관계 | 단일 파일 (통합 Job) |
+| TaskManager 슬롯이 제한적 | 단일 파일 (통합 Job) |
+| 장애 격리가 중요 | 파일 분리 (독립 Job) |
