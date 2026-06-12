@@ -1,0 +1,157 @@
+version: "3.8"
+
+# ============================================================
+# Apache Flink CDC 실습 환경
+# MySQL → PostgreSQL 실시간 동기화
+# ============================================================
+
+networks:
+  cdc-net:
+    driver: bridge
+
+volumes:
+  mysql-data:
+  postgres-data:
+  flink-checkpoints:
+
+services:
+
+  # ─────────────────────────────────────────
+  # MySQL 8.0 (Binlog 활성화)
+  # ─────────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    container_name: cdc-mysql
+    networks:
+      - cdc-net
+    environment:
+      MYSQL_ROOT_PASSWORD: root1234
+      MYSQL_DATABASE: appdb
+      MYSQL_USER: flinkcdc
+      MYSQL_PASSWORD: cdc1234
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql/my.cnf:/etc/mysql/conf.d/cdc.cnf:ro
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot1234"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────
+  # PostgreSQL 15 (Sink)
+  # ─────────────────────────────────────────
+  postgres:
+    image: postgres:15
+    container_name: cdc-postgres
+    networks:
+      - cdc-net
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: flinkcdc
+      POSTGRES_PASSWORD: cdc1234
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flinkcdc -d appdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────
+  # Flink JobManager
+  # ─────────────────────────────────────────
+  jobmanager:
+    image: flink:1.19-scala_2.12
+    container_name: cdc-jobmanager
+    networks:
+      - cdc-net
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        rest.port: 8081
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///flink/checkpoints
+        execution.checkpointing.interval: 30000
+        execution.checkpointing.mode: EXACTLY_ONCE
+        parallelism.default: 2
+    ports:
+      - "8081:8081"      # Flink Web UI
+    volumes:
+      - ./flink/checkpoints:/flink/checkpoints   # named volume → 로컬 경로로 변경
+      - ./flink/lib:/opt/flink/lib/extra:ro   # CDC JAR 경로
+      - ./flink/sql:/opt/flink/sql:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────
+  # Flink TaskManager
+  # ─────────────────────────────────────────
+  taskmanager:
+    image: flink:1.19-scala_2.12
+    container_name: cdc-taskmanager
+    networks:
+      - cdc-net
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 2048m
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///flink/checkpoints
+    volumes:
+      - ./flink/checkpoints:/flink/checkpoints   # named volume → 로컬 경로로 변경
+      - ./flink/lib:/opt/flink/lib/extra:ro
+    depends_on:
+      - jobmanager
+    scale: 1   # TaskManager 수 조정 가능
+
+  # ─────────────────────────────────────────
+  # 데이터 생성기 (대용량 테스트용 Python)
+  # ─────────────────────────────────────────
+  datagen:
+    image: python:3.12-slim
+    container_name: cdc-datagen
+    networks:
+      - cdc-net
+    volumes:
+      - ./datagen:/app
+    working_dir: /app
+    command: >
+      bash -c "
+        pip install mysql-connector-python faker tqdm --quiet &&
+        echo 'Datagen ready. Run: python bulk_insert.py or python cdc_storm.py'
+        tail -f /dev/null
+      "
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────
+  # Adminer (DB 웹 UI - 선택)
+  # ─────────────────────────────────────────
+  adminer:
+    image: adminer
+    container_name: cdc-adminer
+    restart: always
+    networks:
+      - cdc-net
+    ports:
+      - "0.0.0.0:8080:8080"
+    environment:
+      PHP_CLI_SERVER_WORKERS: 4    # IPv4 강제 바인딩 옵션
+    command: php -S 0.0.0.0:8080 -t /var/www/html
+    depends_on:
+      - mysql
+      - postgres
